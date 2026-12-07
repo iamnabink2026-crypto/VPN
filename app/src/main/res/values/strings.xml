@@ -1,3 +1,65 @@
 <resources>
-    <string name="app_name">My Application</string>
+    <string name="app_name">Aegis US</string>
+
+    <!-- Navigation -->
+    <string name="nav_shield">Shield</string>
+    <string name="nav_nodes">US Nodes</string>
+    <string name="nav_security">Security</string>
+
+    <!-- Shield Status -->
+    <string name="status_disconnected">UNPROTECTED</string>
+    <string name="status_preparing">AUTHORIZING</string>
+    <string name="status_connecting">ESTABLISHING TUNNEL</string>
+    <string name="status_connected">PROTECTED</string>
+    <string name="status_reconnecting">RECONNECTING</string>
+    <string name="status_error">TUNNEL ERROR</string>
+    <string name="tap_to_connect">Tap shield to engage US tunnel</string>
+    <string name="tap_to_disconnect">Tap shield to disconnect</string>
+    <string name="unlimited_badge">UNLIMITED US BANDWIDTH</string>
+
+    <!-- Telemetry -->
+    <string name="telemetry_download">DOWN</string>
+    <string name="telemetry_upload">UP</string>
+    <string name="telemetry_session_time">SESSION</string>
+    <string name="telemetry_session_data">TOTAL DATA</string>
+    <string name="telemetry_live_speed">LIVE THROUGHPUT</string>
+    <string name="telemetry_waiting_traffic">Connect to stream live RX/TX telemetry</string>
+    <string name="telemetry_protocol">ENCRYPTION</string>
+
+    <!-- US Nodes -->
+    <string name="fastest_us_title">Fastest US (Auto)</string>
+    <string name="fastest_us_subtitle">Automatically selects lowest-latency US node</string>
+    <string name="probe_latency">Probe Latency</string>
+    <string name="add_us_server">Add US Server</string>
+    <string name="import_conf">Import .conf</string>
+    <string name="us_hubs_section">US REGIONAL HUBS</string>
+    <string name="configured_servers_section">YOUR US CONFIGURATIONS</string>
+    <string name="built_in_shield_section">INSTANT US PRIVACY TUNNEL</string>
+
+    <!-- Security -->
+    <string name="security_kill_switch_title">OS Kill Switch &amp; Always-On VPN</string>
+    <string name="security_kill_switch_desc">Enable Always-on VPN and Block connections without VPN in Android Settings for hardware-enforced leak protection.</string>
+    <string name="open_vpn_settings">Open System VPN Settings</string>
+    <string name="security_auto_reconnect_title">Auto-Reconnect Guard</string>
+    <string name="security_auto_reconnect_desc">Automatically re-establishes your US tunnel after Wi-Fi or cellular handoffs.</string>
+    <string name="security_ipv6_lock_title">IPv6 Leak Protection</string>
+    <string name="security_ipv6_lock_desc">Routes and drops unencrypted IPv6 leaks inside the TUN interface.</string>
+    <string name="security_dns_title">Encrypted US DNS</string>
+    <string name="security_dns_desc">Primary US DNS resolver used inside the tunnel.</string>
+    <string name="security_keystore_title">On-Device Keystore Vault</string>
+    <string name="security_keystore_desc">All server keys and credentials stay encrypted locally with Android Keystore AES-256-GCM. No account required.</string>
+
+    <!-- Notifications -->
+    <string name="vpn_channel_name">Aegis US VPN Tunnel</string>
+    <string name="vpn_channel_desc">Persistent status indicator while Aegis US VPN is active</string>
+    <string name="vpn_notif_connected_title">Aegis US Protected</string>
+    <string name="vpn_notif_connecting_title">Aegis US Connecting</string>
+    <string name="vpn_notif_disconnect_action">Disconnect</string>
+
+    <!-- Content Descriptions -->
+    <string name="cd_us_radar_map">Continental US tactical network grid backdrop</string>
+    <string name="cd_power_shield">Toggle US VPN connection</string>
+    <string name="cd_delete_server">Delete US server profile</string>
+    <string name="cd_edit_server">Edit US server profile</string>
+    <string name="cd_probe_latency">Measure live US node latency</string>
 </resources>

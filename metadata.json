@@ -1,6 +1,6 @@
 {
-  "name": "",
-  "description": "",
+  "name": "Aegis US",
+  "description": "Tactical dark US VPN client with one-tap connection, Fastest US auto-routing, US city hubs, real Android VPN tunneling, live speed graph telemetry, and Kill Switch guidance.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
