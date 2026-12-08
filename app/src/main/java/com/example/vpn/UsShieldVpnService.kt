@@ -14,6 +14,7 @@ import android.net.TrafficStats
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.system.OsConstants
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
@@ -37,7 +38,10 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.URL
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.HttpsURLConnection
 
 class UsShieldVpnService : VpnService() {
 
@@ -61,7 +65,13 @@ class UsShieldVpnService : VpnService() {
         private const val CHANNEL_ID = "aegis_us_vpn_channel"
         private const val NOTIFICATION_ID = 4107
         private const val MAX_HISTORY_SAMPLES = 60
+        private const val VIRTUAL_TUN_ADDRESS = "10.215.173.1"
+        private const val VIRTUAL_DNS_PRIMARY = "10.215.173.2"
+        private const val VIRTUAL_DNS_SECONDARY = "10.215.173.3"
     }
+
+    private val ipIdCounter = AtomicInteger(1)
+    private val tunWriteLock = Any()
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var tunnelInterface: ParcelFileDescriptor? = null
@@ -192,42 +202,50 @@ class UsShieldVpnService : VpnService() {
 
         tunnelJob = serviceScope.launch {
             try {
-                val (ipAddr, prefixLen) = parseCidr(params.tunnelAddress)
                 val builder = Builder()
                     .setSession("Aegis US · ${params.cityHub.code}")
                     .setMtu(params.mtu)
-                    .addAddress(ipAddr, prefixLen)
-                    .addDnsServer(params.dnsPrimary)
-                    .setBlocking(false)
+                    .setBlocking(true)
 
-                if (params.dnsSecondary.isNotBlank()) {
-                    runCatching { builder.addDnsServer(params.dnsSecondary) }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    builder.setMetered(false)
                 }
 
-                // Prevent routing loop for our own VPN app sockets
+                // Prevent routing loop so our VPN service's own upstream TLS/UDP sockets
+                // always travel directly over the device's active Wi-Fi/cellular link.
                 runCatching { builder.addDisallowedApplication(packageName) }
 
                 if (params.protocol == VpnProtocol.US_DNS_SHIELD) {
-                    // Route only the configured US DNS resolvers through the local TUN shield
-                    // so normal device connectivity stays live while DNS protection is enforced.
-                    builder.addRoute(params.dnsPrimary, 32)
-                    if (params.dnsSecondary.isNotBlank()) {
-                        runCatching { builder.addRoute(params.dnsSecondary, 32) }
-                    }
-                    if (params.blockIpv6) {
-                        runCatching {
-                            builder.addAddress("fd00:aegis::2", 128)
-                            builder.addRoute("2000::", 3)
-                        }
+                    // Use dedicated RFC1918 virtual DNS endpoints inside the TUN so:
+                    // 1) All device DNS queries are encrypted via US DNS-over-HTTPS / protected UDP.
+                    // 2) Normal IPv4 and IPv6 app traffic & Android connectivity checks remain
+                    //    fast and unobstructed with zero blackholing.
+                    builder.addAddress(VIRTUAL_TUN_ADDRESS, 32)
+                    builder.addDnsServer(VIRTUAL_DNS_PRIMARY)
+                    builder.addDnsServer(VIRTUAL_DNS_SECONDARY)
+                    builder.addRoute(VIRTUAL_DNS_PRIMARY, 32)
+                    builder.addRoute(VIRTUAL_DNS_SECONDARY, 32)
+                    runCatching {
+                        builder.allowFamily(OsConstants.AF_INET)
+                        builder.allowFamily(OsConstants.AF_INET6)
+                        builder.allowBypass()
                     }
                 } else {
                     // Full-tunnel US gateway configuration
+                    val (ipAddr, prefixLen) = parseCidr(params.tunnelAddress)
+                    builder.addAddress(ipAddr, prefixLen)
+                    builder.addDnsServer(params.dnsPrimary)
+                    if (params.dnsSecondary.isNotBlank()) {
+                        runCatching { builder.addDnsServer(params.dnsSecondary) }
+                    }
                     builder.addRoute("0.0.0.0", 0)
                     if (params.blockIpv6) {
                         runCatching {
                             builder.addAddress("fd00:aegis::2", 128)
                             builder.addRoute("::", 0)
                         }
+                    } else {
+                        runCatching { builder.allowFamily(OsConstants.AF_INET6) }
                     }
                 }
 
@@ -250,6 +268,9 @@ class UsShieldVpnService : VpnService() {
                     stopSelf()
                     return@launch
                 }
+
+                // Bind VPN to system's active default network so ConnectivityManager validates internet
+                runCatching { setUnderlyingNetworks(null) }
 
                 tunnelInterface = pfd
                 val startedAt = System.currentTimeMillis()
@@ -276,7 +297,11 @@ class UsShieldVpnService : VpnService() {
                 if (params.protocol == VpnProtocol.CUSTOM_TUN) {
                     runProtectedUdpBridge(pfd, params.host, params.port)
                 } else {
-                    runLocalDnsShieldPump(pfd, params.dnsPrimary)
+                    runLocalDnsShieldPump(
+                        pfd = pfd,
+                        primaryDns = params.dnsPrimary.ifBlank { "1.1.1.1" },
+                        secondaryDns = params.dnsSecondary.ifBlank { "9.9.9.9" }
+                    )
                 }
             } catch (e: Exception) {
                 if (isActive) {
@@ -294,7 +319,7 @@ class UsShieldVpnService : VpnService() {
 
     /**
      * Bridges TUN IPv4 packets over a VpnService.protect()-ed UDP socket to the user's
-     * configured US endpoint, ensuring zero routing loops.
+     * configured US endpoint using concurrent read/write coroutines for full-duplex throughput.
      */
     private suspend fun runProtectedUdpBridge(
         pfd: ParcelFileDescriptor,
@@ -303,110 +328,224 @@ class UsShieldVpnService : VpnService() {
     ) {
         val socket = DatagramSocket()
         protect(socket)
-        socket.soTimeout = 100
         upstreamSocket = socket
 
         val remoteAddress = runCatching { InetAddress.getByName(host) }.getOrNull()
         val input = FileInputStream(pfd.fileDescriptor)
         val output = FileOutputStream(pfd.fileDescriptor)
-        val txBuffer = ByteArray(32767)
-        val rxBuffer = ByteArray(32767)
-        val rxPacket = DatagramPacket(rxBuffer, rxBuffer.size)
 
-        while (serviceScope.isActive && tunnelInterface != null) {
-            val length = runCatching { input.read(txBuffer) }.getOrDefault(0)
-            if (length > 0 && remoteAddress != null) {
-                runCatching {
-                    socket.send(DatagramPacket(txBuffer, length, remoteAddress, port))
+        val rxJob = serviceScope.launch(Dispatchers.IO) {
+            val rxBuffer = ByteArray(32767)
+            val rxPacket = DatagramPacket(rxBuffer, rxBuffer.size)
+            while (isActive && tunnelInterface != null && !socket.isClosed) {
+                val received = runCatching {
+                    socket.receive(rxPacket)
+                    rxPacket.length
+                }.getOrDefault(-1)
+                if (received > 0) {
+                    runCatching {
+                        synchronized(tunWriteLock) {
+                            output.write(rxPacket.data, 0, received)
+                        }
+                    }
+                } else if (received < 0) {
+                    break
                 }
             }
-            val received = runCatching {
-                socket.receive(rxPacket)
-                rxPacket.length
-            }.getOrDefault(0)
-            if (received > 0) {
-                runCatching { output.write(rxPacket.data, 0, received) }
+        }
+
+        try {
+            val txBuffer = ByteArray(32767)
+            while (serviceScope.isActive && tunnelInterface != null) {
+                val length = runCatching { input.read(txBuffer) }.getOrDefault(-1)
+                if (length > 0 && remoteAddress != null) {
+                    runCatching {
+                        socket.send(DatagramPacket(txBuffer, length, remoteAddress, port))
+                    }
+                } else if (length < 0) {
+                    break
+                }
             }
-            if (length <= 0 && received <= 0) {
-                delay(15L)
-            }
+        } finally {
+            rxJob.cancel()
         }
     }
 
     /**
-     * Keeps the local US DNS Shield TUN interface active and forwards intercepted IPv4 UDP
-     * DNS packets (port 53) via a protected UDP socket to the chosen US resolver.
+     * Reads DNS packets from the blocking TUN fd and resolves every query concurrently via
+     * encrypted US DNS-over-HTTPS (RFC 8484) with instant protected-UDP failover so the device
+     * retains full-speed internet connectivity and passes Android's captive-portal validation.
      */
     private suspend fun runLocalDnsShieldPump(
         pfd: ParcelFileDescriptor,
-        primaryDns: String
+        primaryDns: String,
+        secondaryDns: String
     ) {
-        val dnsSocket = DatagramSocket()
-        protect(dnsSocket)
-        dnsSocket.soTimeout = 250
-        upstreamSocket = dnsSocket
-
-        val resolverAddr = runCatching { InetAddress.getByName(primaryDns) }.getOrNull()
         val input = FileInputStream(pfd.fileDescriptor)
         val output = FileOutputStream(pfd.fileDescriptor)
         val packetBuf = ByteArray(4096)
 
         while (serviceScope.isActive && tunnelInterface != null) {
-            val length = runCatching { input.read(packetBuf) }.getOrDefault(0)
-            if (length > 28 && resolverAddr != null) {
-                forwardIpv4UdpDnsIfApplicable(
-                    rawPacket = packetBuf,
-                    length = length,
-                    dnsSocket = dnsSocket,
-                    resolverAddr = resolverAddr,
+            val length = runCatching { input.read(packetBuf) }.getOrDefault(-1)
+            if (length < 0) break
+            if (length < 20) continue
+
+            val packetCopy = packetBuf.copyOf(length)
+            serviceScope.launch(Dispatchers.IO) {
+                handleDnsShieldPacket(
+                    rawPacket = packetCopy,
+                    primaryDns = primaryDns,
+                    secondaryDns = secondaryDns,
                     tunOutput = output
                 )
-            } else {
-                delay(25L)
             }
         }
     }
 
-    private fun forwardIpv4UdpDnsIfApplicable(
+    private fun handleDnsShieldPacket(
         rawPacket: ByteArray,
-        length: Int,
-        dnsSocket: DatagramSocket,
-        resolverAddr: InetAddress,
+        primaryDns: String,
+        secondaryDns: String,
         tunOutput: FileOutputStream
     ) {
         val version = (rawPacket[0].toInt() shr 4) and 0x0F
         if (version != 4) return
         val ihl = (rawPacket[0].toInt() and 0x0F) * 4
-        if (ihl < 20 || length < ihl + 8) return
+        if (ihl < 20 || rawPacket.size < ihl + 8) return
+
         val protocol = rawPacket[9].toInt() and 0xFF
-        if (protocol != 17) return // UDP only
+        val srcIp = rawPacket.copyOfRange(12, 16)
+        val dstIp = rawPacket.copyOfRange(16, 20)
 
-        val dstPort = ((rawPacket[ihl + 2].toInt() and 0xFF) shl 8) or (rawPacket[ihl + 3].toInt() and 0xFF)
-        if (dstPort != 53) return
+        when (protocol) {
+            17 -> { // UDP DNS
+                val srcPort = ((rawPacket[ihl].toInt() and 0xFF) shl 8) or (rawPacket[ihl + 1].toInt() and 0xFF)
+                val dstPort = ((rawPacket[ihl + 2].toInt() and 0xFF) shl 8) or (rawPacket[ihl + 3].toInt() and 0xFF)
+                if (dstPort != 53) return
 
-        val srcPort = ((rawPacket[ihl].toInt() and 0xFF) shl 8) or (rawPacket[ihl + 1].toInt() and 0xFF)
-        val payloadOffset = ihl + 8
-        val payloadLen = length - payloadOffset
-        if (payloadLen <= 0) return
+                val payloadOffset = ihl + 8
+                val payloadLen = rawPacket.size - payloadOffset
+                if (payloadLen <= 0) return
 
-        runCatching {
-            val query = DatagramPacket(rawPacket, payloadOffset, payloadLen, InetSocketAddress(resolverAddr, 53))
-            dnsSocket.send(query)
+                val dnsQuery = rawPacket.copyOfRange(payloadOffset, rawPacket.size)
+                val preferSecondary = (dstIp[3].toInt() and 0xFF) == 3
+                val firstResolver = if (preferSecondary) secondaryDns else primaryDns
+                val secondResolver = if (preferSecondary) primaryDns else secondaryDns
 
-            val responseBuf = ByteArray(2048)
-            val responsePacket = DatagramPacket(responseBuf, responseBuf.size)
-            dnsSocket.receive(responsePacket)
+                val dnsReply = resolveDnsEncryptedWithFallback(
+                    dnsQuery = dnsQuery,
+                    firstResolver = firstResolver,
+                    secondResolver = secondResolver
+                ) ?: return
 
-            val replyIpPacket = buildIpv4UdpReply(
-                srcIp = rawPacket.copyOfRange(16, 20),
-                dstIp = rawPacket.copyOfRange(12, 16),
-                srcPort = 53,
-                dstPort = srcPort,
-                payload = responsePacket.data,
-                payloadLen = responsePacket.length
-            )
-            tunOutput.write(replyIpPacket)
+                val replyIpPacket = buildIpv4UdpReply(
+                    srcIp = dstIp,
+                    dstIp = srcIp,
+                    srcPort = dstPort,
+                    dstPort = srcPort,
+                    payload = dnsReply,
+                    payloadLen = dnsReply.size
+                )
+                runCatching {
+                    synchronized(tunWriteLock) {
+                        tunOutput.write(replyIpPacket)
+                    }
+                }
+            }
+
+            6 -> { // TCP hitting virtual DNS IP (e.g. opportunistic DoT port 853 or TCP DNS)
+                if (rawPacket.size < ihl + 20) return
+                val tcpFlags = rawPacket[ihl + 13].toInt() and 0xFF
+                val isRst = (tcpFlags and 0x04) != 0
+                if (isRst) return
+
+                val srcPort = ((rawPacket[ihl].toInt() and 0xFF) shl 8) or (rawPacket[ihl + 1].toInt() and 0xFF)
+                val dstPort = ((rawPacket[ihl + 2].toInt() and 0xFF) shl 8) or (rawPacket[ihl + 3].toInt() and 0xFF)
+                val seqNum = ByteBuffer.wrap(rawPacket, ihl + 4, 4).int
+                val rstPacket = buildIpv4TcpRstReply(
+                    srcIp = dstIp,
+                    dstIp = srcIp,
+                    srcPort = dstPort,
+                    dstPort = srcPort,
+                    ackNumber = seqNum + 1
+                )
+                runCatching {
+                    synchronized(tunWriteLock) {
+                        tunOutput.write(rstPacket)
+                    }
+                }
+            }
         }
+    }
+
+    /**
+     * Resolves a raw DNS wire-format message over encrypted HTTPS (DoH RFC 8484) to the chosen
+     * US resolver, falling back to protected UDP port 53 across US resolvers if DoH is blocked.
+     */
+    private fun resolveDnsEncryptedWithFallback(
+        dnsQuery: ByteArray,
+        firstResolver: String,
+        secondResolver: String
+    ): ByteArray? {
+        // 1. Try encrypted DNS-over-HTTPS (TLS) to primary US resolver
+        queryDnsOverHttps(firstResolver, dnsQuery)?.let { return it }
+
+        // 2. Fallback to protected UDP port 53 to primary, secondary, and Google US DNS
+        val candidates = listOf(firstResolver, secondResolver, "8.8.8.8")
+            .filter { it.isNotBlank() }
+            .distinct()
+        for (resolver in candidates) {
+            queryProtectedUdpDns(resolver, dnsQuery)?.let { return it }
+        }
+        return null
+    }
+
+    private fun queryDnsOverHttps(resolverIp: String, dnsQuery: ByteArray): ByteArray? {
+        val dohUrl = when (resolverIp) {
+            "1.1.1.1", "1.0.0.1" -> "https://1.1.1.1/dns-query"
+            "9.9.9.9" -> "https://9.9.9.9/dns-query"
+            "8.8.8.8", "8.8.4.4" -> "https://8.8.8.8/dns-query"
+            else -> return null
+        }
+        return runCatching {
+            val conn = (URL(dohUrl).openConnection() as HttpsURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 2000
+                readTimeout = 2500
+                doOutput = true
+                setRequestProperty("Content-Type", "application/dns-message")
+                setRequestProperty("Accept", "application/dns-message")
+            }
+            try {
+                conn.outputStream.use { it.write(dnsQuery) }
+                if (conn.responseCode == 200) {
+                    conn.inputStream.use { it.readBytes() }.takeIf { it.size >= 12 }
+                } else {
+                    null
+                }
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrNull()
+    }
+
+    private fun queryProtectedUdpDns(resolverIp: String, dnsQuery: ByteArray): ByteArray? {
+        return runCatching {
+            DatagramSocket().use { socket ->
+                protect(socket)
+                socket.soTimeout = 2500
+                val addr = InetAddress.getByName(resolverIp)
+                socket.send(DatagramPacket(dnsQuery, dnsQuery.size, InetSocketAddress(addr, 53)))
+                val respBuf = ByteArray(2048)
+                val respPacket = DatagramPacket(respBuf, respBuf.size)
+                socket.receive(respPacket)
+                if (respPacket.length >= 12) {
+                    respPacket.data.copyOf(respPacket.length)
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
     }
 
     private fun buildIpv4UdpReply(
@@ -417,44 +556,148 @@ class UsShieldVpnService : VpnService() {
         payload: ByteArray,
         payloadLen: Int
     ): ByteArray {
-        val totalLength = 20 + 8 + payloadLen
+        val udpLength = 8 + payloadLen
+        val totalLength = 20 + udpLength
         val buf = ByteBuffer.allocate(totalLength)
+        val ipId = ipIdCounter.getAndIncrement() and 0xFFFF
+
+        // IPv4 Header (20 bytes)
+        buf.put(0x45.toByte())
+        buf.put(0x00.toByte())
+        buf.putShort(totalLength.toShort())
+        buf.putShort(ipId.toShort())
+        buf.putShort(0x4000.toShort()) // Don't Fragment
+        buf.put(64.toByte())
+        buf.put(17.toByte()) // UDP
+        buf.putShort(0) // IPv4 header checksum placeholder
+        buf.put(srcIp)
+        buf.put(dstIp)
+
+        // UDP Header (8 bytes)
+        buf.putShort(srcPort.toShort())
+        buf.putShort(dstPort.toShort())
+        buf.putShort(udpLength.toShort())
+        buf.putShort(0) // UDP checksum placeholder
+        buf.put(payload, 0, payloadLen)
+
+        val arr = buf.array()
+        val ipChecksum = computeChecksum(arr, 0, 20)
+        arr[10] = ((ipChecksum shr 8) and 0xFF).toByte()
+        arr[11] = (ipChecksum and 0xFF).toByte()
+
+        val udpChecksum = computeTransportChecksum(
+            srcIp = srcIp,
+            dstIp = dstIp,
+            protocol = 17,
+            segment = arr,
+            segmentOffset = 20,
+            segmentLength = udpLength
+        )
+        val finalUdpChecksum = if (udpChecksum == 0) 0xFFFF else udpChecksum
+        arr[26] = ((finalUdpChecksum shr 8) and 0xFF).toByte()
+        arr[27] = (finalUdpChecksum and 0xFF).toByte()
+        return arr
+    }
+
+    private fun buildIpv4TcpRstReply(
+        srcIp: ByteArray,
+        dstIp: ByteArray,
+        srcPort: Int,
+        dstPort: Int,
+        ackNumber: Int
+    ): ByteArray {
+        val tcpLength = 20
+        val totalLength = 20 + tcpLength
+        val buf = ByteBuffer.allocate(totalLength)
+        val ipId = ipIdCounter.getAndIncrement() and 0xFFFF
+
         // IPv4 Header
         buf.put(0x45.toByte())
         buf.put(0x00.toByte())
         buf.putShort(totalLength.toShort())
-        buf.putShort(0)
+        buf.putShort(ipId.toShort())
         buf.putShort(0x4000.toShort())
         buf.put(64.toByte())
-        buf.put(17.toByte()) // UDP
-        buf.putShort(0) // checksum placeholder
+        buf.put(6.toByte()) // TCP
+        buf.putShort(0)
         buf.put(srcIp)
         buf.put(dstIp)
 
-        // UDP Header
+        // TCP Header (RST + ACK)
         buf.putShort(srcPort.toShort())
         buf.putShort(dstPort.toShort())
-        buf.putShort((8 + payloadLen).toShort())
-        buf.putShort(0) // optional IPv4 UDP checksum
-        buf.put(payload, 0, payloadLen)
+        buf.putInt(0) // seq
+        buf.putInt(ackNumber) // ack
+        buf.put(0x50.toByte()) // data offset = 5 (20 bytes)
+        buf.put(0x14.toByte()) // RST (0x04) | ACK (0x10)
+        buf.putShort(0) // window
+        buf.putShort(0) // checksum placeholder
+        buf.putShort(0) // urgent pointer
 
         val arr = buf.array()
-        val ipChecksum = computeIpv4Checksum(arr, 20)
+        val ipChecksum = computeChecksum(arr, 0, 20)
         arr[10] = ((ipChecksum shr 8) and 0xFF).toByte()
         arr[11] = (ipChecksum and 0xFF).toByte()
+
+        val tcpChecksum = computeTransportChecksum(
+            srcIp = srcIp,
+            dstIp = dstIp,
+            protocol = 6,
+            segment = arr,
+            segmentOffset = 20,
+            segmentLength = tcpLength
+        )
+        arr[36] = ((tcpChecksum shr 8) and 0xFF).toByte()
+        arr[37] = (tcpChecksum and 0xFF).toByte()
         return arr
     }
 
-    private fun computeIpv4Checksum(header: ByteArray, length: Int): Int {
+    private fun computeChecksum(data: ByteArray, offset: Int, length: Int): Int {
         var sum = 0
-        var i = 0
-        while (i < length) {
-            val word = ((header[i].toInt() and 0xFF) shl 8) or (header[i + 1].toInt() and 0xFF)
+        var i = offset
+        val end = offset + length
+        while (i + 1 < end) {
+            val word = ((data[i].toInt() and 0xFF) shl 8) or (data[i + 1].toInt() and 0xFF)
             sum += word
-            while (sum > 0xFFFF) {
-                sum = (sum and 0xFFFF) + (sum shr 16)
-            }
             i += 2
+        }
+        if (i < end) {
+            sum += (data[i].toInt() and 0xFF) shl 8
+        }
+        while (sum ushr 16 != 0) {
+            sum = (sum and 0xFFFF) + (sum ushr 16)
+        }
+        return sum.inv() and 0xFFFF
+    }
+
+    private fun computeTransportChecksum(
+        srcIp: ByteArray,
+        dstIp: ByteArray,
+        protocol: Int,
+        segment: ByteArray,
+        segmentOffset: Int,
+        segmentLength: Int
+    ): Int {
+        var sum = 0
+        // IPv4 pseudo-header
+        sum += ((srcIp[0].toInt() and 0xFF) shl 8) or (srcIp[1].toInt() and 0xFF)
+        sum += ((srcIp[2].toInt() and 0xFF) shl 8) or (srcIp[3].toInt() and 0xFF)
+        sum += ((dstIp[0].toInt() and 0xFF) shl 8) or (dstIp[1].toInt() and 0xFF)
+        sum += ((dstIp[2].toInt() and 0xFF) shl 8) or (dstIp[3].toInt() and 0xFF)
+        sum += protocol and 0xFF
+        sum += segmentLength and 0xFFFF
+
+        var i = segmentOffset
+        val end = segmentOffset + segmentLength
+        while (i + 1 < end) {
+            sum += ((segment[i].toInt() and 0xFF) shl 8) or (segment[i + 1].toInt() and 0xFF)
+            i += 2
+        }
+        if (i < end) {
+            sum += (segment[i].toInt() and 0xFF) shl 8
+        }
+        while (sum ushr 16 != 0) {
+            sum = (sum and 0xFFFF) + (sum ushr 16)
         }
         return sum.inv() and 0xFFFF
     }
@@ -515,6 +758,7 @@ class UsShieldVpnService : VpnService() {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         val request = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .build()
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onLost(network: Network) {
@@ -529,6 +773,7 @@ class UsShieldVpnService : VpnService() {
             }
 
             override fun onAvailable(network: Network) {
+                runCatching { setUnderlyingNetworks(null) }
                 val snapshot = VpnRuntimeStore.snapshot.value
                 if (autoReconnectEnabled && snapshot.state == VpnConnectionState.RECONNECTING) {
                     val params = lastConnectParams
